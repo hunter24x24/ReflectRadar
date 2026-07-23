@@ -30,6 +30,7 @@
 # ---------------------------------------------------------------------------
 
 import sys
+import os
 import time
 import json
 import re
@@ -46,7 +47,10 @@ from burp import ITab
 from burp import IParameter
 
 # --- Java / Swing -----------------------------------------------------------
-from java.io import PrintWriter, File
+from java.io import PrintWriter, File, BufferedReader, InputStreamReader
+from java.net import URL as JURL, NetworkInterface, InetAddress
+from java.security import MessageDigest
+from java.lang import System as JSystem, String as JString
 from java.awt import BorderLayout, GridLayout, FlowLayout, Dimension, Font, Color
 from java.awt import Toolkit
 from java.awt.datatransfer import StringSelection
@@ -70,6 +74,11 @@ class Config(object):
     def __init__(self):
         # --- master switches ------------------------------------------------
         self.enabled = True            # Enable Extension
+
+        # --- licensing (all features gated until validated) ----------------
+        self.licensed = False          # becomes True only after key validation
+        self.license_key = ""          # machine-derived key, shown in the UI
+        self.license_recheck_seconds = 3600   # silent re-validation every 1 hour
         self.enable_get = True         # Enable GET requests
         self.enable_post = True        # Enable POST requests
         self.enable_json = True        # Enable JSON body parsing
@@ -127,6 +136,31 @@ COLOR_RED = Color(200, 0, 0)
 COLOR_GREEN = Color(0, 140, 0)
 COLOR_BLUE = Color(0, 90, 200)
 COLOR_ORANGE = Color(220, 120, 0)
+COLOR_YELLOW = Color(240, 210, 0)
+
+# Content-types where a reflection is most likely to actually execute/render.
+# A reflection landing in one of these is coloured RED; anything else YELLOW.
+RED_CONTENT_TYPES = set([
+    "text/html",
+    "application/xhtml+xml",
+    "image/svg+xml",
+    "application/x-www-form-urlencoded",
+    "text/javascript",
+    "application/javascript",
+    "text/plain",
+])
+
+
+def content_color(content_type):
+    """RED for renderable/executable content-types, YELLOW for everything else."""
+    base = (content_type or "").split(";")[0].strip().lower()
+    return COLOR_RED if base in RED_CONTENT_TYPES else COLOR_YELLOW
+
+
+def content_hl(content_type):
+    """Burp proxy highlight colour name matching the content-type scheme."""
+    base = (content_type or "").split(";")[0].strip().lower()
+    return "red" if base in RED_CONTENT_TYPES else "yellow"
 
 
 def build_probes(config):
@@ -151,6 +185,55 @@ def build_probes(config):
                        "value": custom, "color": COLOR_ORANGE,
                        "hl": "orange", "sev": 1})
     return probes
+
+
+def html_context(body, idx):
+    """
+    Best-effort description of WHERE in the HTML a reflection landed, given the
+    response body and the index of the reflected token. Returns a short string
+    such as:
+        in <input> attribute 'value' (double-quoted)
+        inside <script> (JS context)
+        HTML text inside <div>
+        inside HTML comment
+    """
+    try:
+        start = max(0, idx - 400)
+        pre = body[start:idx]
+        low = pre.lower()
+
+        # script / style blocks
+        if low.rfind("<script") > low.rfind("</script"):
+            return "inside <script> (JS context)"
+        if low.rfind("<style") > low.rfind("</style"):
+            return "inside <style> (CSS context)"
+
+        # HTML comment
+        if pre.rfind("<!--") > pre.rfind("-->"):
+            return "inside HTML comment"
+
+        lt = pre.rfind("<")
+        gt = pre.rfind(">")
+        if lt > gt:
+            # we are inside a tag declaration: <tag attr="...HERE
+            frag = pre[lt + 1:]
+            tm = re.match(r'\s*/?([a-zA-Z][\w:-]*)', frag)
+            tag = tm.group(1) if tm else "?"
+            am = re.search(r'([a-zA-Z_:][-\w:.]*)\s*=\s*(["\'])[^"\']*$', frag)
+            if am:
+                quoted = "double-quoted" if am.group(2) == '"' else "single-quoted"
+                return "in <%s> attribute '%s' (%s value)" % (
+                    tag, am.group(1), quoted)
+            return "in <%s> tag (attribute name / unquoted)" % tag
+
+        # otherwise we are in a text node -> nearest enclosing open tag
+        last = None
+        for mm in re.finditer(r'<([a-zA-Z][\w:-]*)[^>]*>', pre):
+            last = mm
+        tag = last.group(1) if last else "body"
+        return "HTML text inside <%s>" % tag
+    except Exception:
+        return "unknown"
 
 
 # ===========================================================================
@@ -205,6 +288,218 @@ class Utilities(object):
             Toolkit.getDefaultToolkit().getSystemClipboard().setContents(sel, None)
         except Exception:
             pass
+
+    def response_content_type(self, response):
+        """Return the response Content-Type header value (or '' if absent)."""
+        try:
+            info = self._helpers.analyzeResponse(response)
+            for h in info.getHeaders():
+                if h.lower().startswith("content-type:"):
+                    return h.split(":", 1)[1].strip()
+            return info.getStatedMimeType() or ""
+        except Exception:
+            return ""
+
+
+# ===========================================================================
+#  LicenseManager : machine-bound key + remote allow-list validation
+# ===========================================================================
+class LicenseManager(object):
+    """
+    Derives a stable per-machine license key and validates it against a remote
+    allow-list. Until validation succeeds, the extension stays inert.
+
+    NOTE: this is a client-side gate. It deters casual sharing (each machine
+    produces a different key that must be added to the allow-list), but anyone
+    who can edit the source can bypass it. For strong enforcement the paid work
+    must live on a server you control.
+    """
+
+    LICENSE_URL = ("https://raw.githubusercontent.com/hunter24x24/"
+                   "XSS_users/refs/heads/main/xss_api.txt")
+
+    def __init__(self, config, logger):
+        self._cfg = config
+        self._logger = logger
+        # Persist the key so it NEVER changes between sessions (a shifting MAC
+        # from VPN/virtual adapters would otherwise regenerate a different key
+        # that is no longer in the allow-list).
+        self._id_path = self._id_file_path()
+        self._key = self._load_or_create_key()
+        self._cfg.license_key = self._key
+        self._auto_running = False
+        self._auto_thread = None
+
+    def key(self):
+        return self._key
+
+    # ---- silent hourly re-validation ----------------------------------
+    def start_auto(self, on_result):
+        """
+        Start a background loop that silently re-validates the key every
+        `license_recheck_seconds`. If the key is no longer authorised, the
+        licensed flag is cleared, which immediately blocks every feature.
+        `on_result(ok, msg)` is called after each check for UI updates.
+        """
+        self._auto_running = True
+
+        def loop():
+            while self._auto_running:
+                slept = 0
+                interval = self._cfg.license_recheck_seconds
+                # sleep in small steps so stop() is responsive
+                while self._auto_running and slept < interval:
+                    time.sleep(2)
+                    slept += 2
+                if not self._auto_running:
+                    break
+                ok, msg = self.validate()   # sets self._cfg.licensed
+                try:
+                    on_result(ok, msg)
+                except Exception:
+                    pass
+
+        self._auto_thread = threading.Thread(target=loop,
+                                             name="xss-license-auto")
+        self._auto_thread.setDaemon(True)
+        self._auto_thread.start()
+
+    def stop(self):
+        self._auto_running = False
+
+    # ---- persistent, stable key ---------------------------------------
+    def _id_file_path(self):
+        try:
+            home = JSystem.getProperty("user.home") or "."
+        except Exception:
+            home = "."
+        return os.path.join(home, ".xss_sentinel_id")
+
+    def _load_or_create_key(self):
+        # reuse a previously stored key if we have one
+        try:
+            if os.path.exists(self._id_path):
+                f = open(self._id_path, "r")
+                try:
+                    data = f.read().strip()
+                finally:
+                    f.close()
+                if data:
+                    return data
+        except Exception:
+            pass
+        key = self._make_key(self._fingerprint())
+        try:
+            f = open(self._id_path, "w")
+            try:
+                f.write(key)
+            finally:
+                f.close()
+        except Exception:
+            pass
+        return key
+
+    # ---- machine fingerprint ------------------------------------------
+    def _fingerprint(self):
+        parts = []
+        try:
+            parts.append(InetAddress.getLocalHost().getHostName())
+        except Exception:
+            pass
+        try:
+            # collect ALL MAC addresses and sort them, so the key does not
+            # depend on interface enumeration order
+            macs = []
+            en = NetworkInterface.getNetworkInterfaces()
+            while en.hasMoreElements():
+                ni = en.nextElement()
+                try:
+                    if ni.isLoopback() or ni.isVirtual():
+                        continue
+                    mac = ni.getHardwareAddress()
+                    if mac is not None and len(mac) > 0:
+                        macs.append("".join("%02x" % (b & 0xff) for b in mac))
+                except Exception:
+                    continue
+            if macs:
+                parts.append("".join(sorted(macs)))
+        except Exception:
+            pass
+        try:
+            parts.append(JSystem.getProperty("user.name") or "")
+            parts.append(JSystem.getProperty("os.name") or "")
+        except Exception:
+            pass
+        raw = "|".join([p for p in parts if p])
+        return raw or "unknown-machine"
+
+    def _sha256_hex(self, s):
+        md = MessageDigest.getInstance("SHA-256")
+        digest = md.digest(JString(s).getBytes("UTF-8"))
+        return "".join("%02x" % (b & 0xff) for b in digest)
+
+    def _make_key(self, machine):
+        h = self._sha256_hex(machine).upper()
+        g = h[:16]
+        return "XSS-%s-%s-%s-%s" % (g[0:4], g[4:8], g[8:12], g[12:16])
+
+    # ---- validation ----------------------------------------------------
+    def validate(self):
+        """Fetch the allow-list and return (ok, message)."""
+        try:
+            lines = self._fetch(self.LICENSE_URL)
+        except Exception:
+            self._cfg.licensed = False
+            self._logger.error("license fetch", sys.exc_info())
+            return (False,
+                    "Could not reach license server (see Extensions > Output).")
+
+        # normalise our key: uppercase, strip whitespace + any BOM
+        key = str(self._key).strip().upper().replace(u"\ufeff", "")
+        count = 0
+        for raw in lines:
+            token = str(raw).strip().replace(u"\ufeff", "")
+            if not token or token.startswith("#"):
+                continue
+            count += 1
+            up = token.upper()
+            if up == key or key in up:
+                self._cfg.licensed = True
+                self._logger.info("License validated. All features enabled.")
+                return (True, "License validated - all features enabled.")
+
+        self._cfg.licensed = False
+        self._logger.info("License NOT found. Checked %d entries for key %s"
+                          % (count, self._key))
+        return (False,
+                "Key not authorised (checked %d entries). Put the EXACT key "
+                "in the file; GitHub's cache can take ~1 min." % count)
+
+    def _fetch(self, url):
+        # cache-busting query + no-cache headers so GitHub's CDN does not serve
+        # a stale copy right after the allow-list is updated
+        bust = url + ("&" if "?" in url else "?") + "nocache=" + \
+            str(int(time.time() * 1000))
+        conn = JURL(bust).openConnection()
+        conn.setConnectTimeout(10000)
+        conn.setReadTimeout(10000)
+        try:
+            conn.setInstanceFollowRedirects(True)
+        except Exception:
+            pass
+        conn.setRequestProperty("User-Agent", "XSS-Sentinel")
+        conn.setRequestProperty("Cache-Control", "no-cache")
+        conn.setRequestProperty("Pragma", "no-cache")
+        reader = BufferedReader(InputStreamReader(conn.getInputStream(), "UTF-8"))
+        out = []
+        try:
+            line = reader.readLine()
+            while line is not None:
+                out.append(line)
+                line = reader.readLine()
+        finally:
+            reader.close()
+        return out
 
 
 # ===========================================================================
@@ -571,6 +866,13 @@ class ReflectionDetector(object):
         offset = self._helpers.analyzeResponse(response).getBodyOffset()
         return self._helpers.bytesToString(response)[offset:]
 
+    def status_length(self, response):
+        """Return (status_code, body_length) for a response."""
+        if response is None:
+            return 0, 0
+        info = self._helpers.analyzeResponse(response)
+        return info.getStatusCode(), len(response) - info.getBodyOffset()
+
 
 # ===========================================================================
 #  Logger : timestamped output to stdout (Extensions Output tab) + UI pane
@@ -630,6 +932,8 @@ class ResultRow(object):
         self.host = host
         self.port = port
         self.https = https
+        self.content_type = ""            # response Content-Type
+        self.context = ""                 # HTML context of the reflection
         # --- live-monitor bookkeeping --------------------------------------
         self.rid = None                   # unique id assigned by the Scanner
         self.model_index = None           # row index once added to the table
@@ -664,8 +968,8 @@ class ResultRow(object):
 
 class ResultsTableModel(AbstractTableModel):
 
-    COLUMNS = ["Time", "Method", "URL", "Parameter", "Status",
-               "Reflection", "Length"]
+    COLUMNS = ["Time", "Method", "URL", "Where", "Status",
+               "Reflection", "Content-Type", "Context", "Length"]
 
     def __init__(self):
         self._rows = []
@@ -683,7 +987,7 @@ class ResultsTableModel(AbstractTableModel):
     def getValueAt(self, row, col):
         r = self._rows[row]
         return [r.time, r.method, r.url, r.param, str(r.status),
-                r.reflection, str(r.length)][col]
+                r.reflection, r.content_type, r.context, str(r.length)][col]
 
     def isCellEditable(self, row, col):
         return False
@@ -729,9 +1033,10 @@ class VulnRenderer(DefaultTableCellRenderer):
             model_row = table.convertRowIndexToModel(row)
             r = self._model.get_row(model_row)
             if r is not None and r.color_val is not None:
-                # colour reflects the highest-severity probe that reflected
+                # colour reflects the content-type of the reflection
                 comp.setBackground(r.color_val)
-                comp.setForeground(Color.WHITE)
+                comp.setForeground(Color.BLACK if r.color_val == COLOR_YELLOW
+                                   else Color.WHITE)
             elif not is_selected:
                 comp.setBackground(table.getBackground())
                 comp.setForeground(table.getForeground())
@@ -745,14 +1050,18 @@ class VulnRenderer(DefaultTableCellRenderer):
 # ===========================================================================
 class ExtensionUI(ITab):
 
-    def __init__(self, callbacks, config, logger):
+    def __init__(self, callbacks, config, logger, license_mgr):
         self._callbacks = callbacks
         self._cfg = config
         self._logger = logger
-        self.model = ResultsTableModel()
+        self._license = license_mgr
+        # separate models: reflected (live monitor) and stored findings
+        self.model = ResultsTableModel()          # reflected / live monitor
+        self.model_stored = ResultsTableModel()   # stored findings only
         self._repeater_counter = 0     # for XSS-1, XSS-2, ... Repeater tabs
         self._count_monitored = 0
         self._count_reflected = 0
+        self._count_stored = 0
         self._build()
 
     # ---- ITab ----------------------------------------------------------
@@ -769,26 +1078,14 @@ class ExtensionUI(ITab):
         # settings panel (top)
         settings = self._build_settings()
 
-        # results table (center)
-        self.table = JTable(self.model)
-        self.table.setSelectionMode(ListSelectionModel.MULTIPLE_INTERVAL_SELECTION)
-        self.table.setAutoResizeMode(JTable.AUTO_RESIZE_OFF)
-        self.table.getColumnModel().getColumn(2).setPreferredWidth(420)  # URL
-        # red-row renderer for vulnerable findings (applied to every column)
-        renderer = VulnRenderer(self.model)
-        for i in range(self.model.getColumnCount()):
-            self.table.getColumnModel().getColumn(i).setCellRenderer(renderer)
+        # two result tables: Reflected (live) and Stored
+        self.table, refl_scroll, self.sorter = self._make_table(self.model)
+        self.table_stored, stored_scroll, self.sorter_stored = \
+            self._make_table(self.model_stored)
 
-        # sortable columns (Status + Length sort numerically)
-        self.sorter = TableRowSorter(self.model)
-        self.sorter.setComparator(4, self._IntComparator())   # Status
-        self.sorter.setComparator(6, self._IntComparator())   # Length
-        self.table.setRowSorter(self.sorter)
-
-        table_scroll = JScrollPane(self.table)
-
-        # right-click menu + double-click handler
-        self.table.addMouseListener(self._TableMouse(self))
+        self.result_tabs = JTabbedPane()
+        self.result_tabs.addTab("Reflected", refl_scroll)
+        self.result_tabs.addTab("Stored", stored_scroll)
 
         # log pane (bottom)
         self.log_area = JTextArea()
@@ -796,12 +1093,85 @@ class ExtensionUI(ITab):
         self.log_area.setFont(Font("Monospaced", Font.PLAIN, 12))
         log_scroll = JScrollPane(self.log_area)
 
-        split = JSplitPane(JSplitPane.VERTICAL_SPLIT, table_scroll, log_scroll)
+        split = JSplitPane(JSplitPane.VERTICAL_SPLIT, self.result_tabs, log_scroll)
         split.setResizeWeight(0.72)
 
-        self._root.add(settings, BorderLayout.NORTH)
         self._root.add(split, BorderLayout.CENTER)
         self._root.add(self._build_statusbar(), BorderLayout.SOUTH)
+
+        # license panel above the settings
+        north = JPanel(BorderLayout())
+        north.add(self._build_license_panel(), BorderLayout.NORTH)
+        north.add(settings, BorderLayout.CENTER)
+        self._root.add(north, BorderLayout.NORTH)
+
+        # try to validate automatically once on load (still gated by allow-list)
+        self._on_validate()
+
+    def _build_license_panel(self):
+        panel = JPanel(FlowLayout(FlowLayout.LEFT))
+        panel.setBorder(BorderFactory.createTitledBorder(
+            "License  (validate to enable all features)"))
+        panel.add(JLabel("Your Key:"))
+        self.tf_key = JTextField(self._license.key(), 24)
+        self.tf_key.setEditable(False)
+        panel.add(self.tf_key)
+        panel.add(JButton("Copy Key", actionPerformed=lambda e:
+                  Utilities(None).copy_to_clipboard(self._license.key())))
+        self.btn_validate = JButton("Validate Key",
+                                    actionPerformed=self._on_validate)
+        panel.add(self.btn_validate)
+        self.lbl_license = JLabel("Status: NOT VALIDATED - features disabled")
+        self.lbl_license.setForeground(COLOR_RED)
+        self.lbl_license.setFont(Font("SansSerif", Font.BOLD, 12))
+        panel.add(self.lbl_license)
+        return panel
+
+    def _on_validate(self, event=None):
+        self.lbl_license.setText("Status: validating...")
+        self.lbl_license.setForeground(Color(110, 110, 110))
+
+        def worker():
+            ok, msg = self._license.validate()
+            SwingUtilities.invokeLater(lambda: self._set_license_status(ok, msg))
+        t = threading.Thread(target=worker, name="xss-license")
+        t.setDaemon(True)
+        t.start()
+
+    def _set_license_status(self, ok, msg):
+        if ok:
+            self.lbl_license.setText("Status: VALIDATED - " + msg)
+            self.lbl_license.setForeground(COLOR_GREEN)
+        else:
+            self.lbl_license.setText("Status: NOT VALIDATED - " + msg)
+            self.lbl_license.setForeground(COLOR_RED)
+        self._logger.info(msg)
+
+    def _on_auto_result(self, ok, msg):
+        """Silent hourly re-check result -> update status; block if revoked."""
+        def upd():
+            self._set_license_status(ok, msg)
+            if not ok:
+                self._logger.info("Hourly license re-check failed - all "
+                                  "features are now blocked.")
+        SwingUtilities.invokeLater(upd)
+
+    def _make_table(self, model):
+        """Create a results JTable (renderer + sorter + mouse menu) for a model."""
+        table = JTable(model)
+        table.setSelectionMode(ListSelectionModel.MULTIPLE_INTERVAL_SELECTION)
+        table.setAutoResizeMode(JTable.AUTO_RESIZE_OFF)
+        table.getColumnModel().getColumn(2).setPreferredWidth(360)   # URL
+        table.getColumnModel().getColumn(7).setPreferredWidth(220)   # Context
+        renderer = VulnRenderer(model)
+        for i in range(model.getColumnCount()):
+            table.getColumnModel().getColumn(i).setCellRenderer(renderer)
+        sorter = TableRowSorter(model)
+        sorter.setComparator(4, self._IntComparator())   # Status
+        sorter.setComparator(8, self._IntComparator())   # Length
+        table.setRowSorter(sorter)
+        table.addMouseListener(self._TableMouse(self, table, model))
+        return table, JScrollPane(table), sorter
 
     class _IntComparator(Comparator):
         """Numeric comparator so Status/Length columns sort as numbers."""
@@ -813,10 +1183,10 @@ class ExtensionUI(ITab):
 
     def _build_statusbar(self):
         bar = JPanel(BorderLayout())
-        self.stats_label = JLabel(" Monitored: 0    Reflected: 0 ")
-        legend = JLabel("Legend:  '  = blue    \"  = green    <> = red    "
-                        "custom = orange        ")
-        author = JLabel("xss_test  -  created by huzaifa0x0   ")
+        self.stats_label = JLabel(" Monitored: 0   Reflected: 0   Stored: 0 ")
+        legend = JLabel("Legend:  RED = renderable/executable content-type    "
+                        "YELLOW = other content-type        ")
+        author = JLabel("XSS Sentinel  -  created by huzaifa0x0   ")
         author.setFont(Font("SansSerif", Font.BOLD, 12))
         left = JPanel(FlowLayout(FlowLayout.LEFT))
         left.add(self.stats_label)
@@ -827,13 +1197,14 @@ class ExtensionUI(ITab):
         return bar
 
     def _refresh_stats(self):
-        self.stats_label.setText(" Monitored: %d    Reflected: %d " %
-                                 (self._count_monitored, self._count_reflected))
+        self.stats_label.setText(
+            " Monitored: %d   Reflected: %d   Stored: %d " %
+            (self._count_monitored, self._count_reflected, self._count_stored))
 
     def _build_settings(self):
         panel = JPanel(BorderLayout())
         panel.setBorder(BorderFactory.createTitledBorder(
-            "xss_test settings  (created by huzaifa0x0)"))
+            "XSS Sentinel settings  (created by huzaifa0x0)"))
 
         checks = JPanel(GridLayout(0, 4, 6, 4))
         self.cb_enabled = self._checkbox("Enable Extension", self._cfg.enabled)
@@ -961,13 +1332,21 @@ class ExtensionUI(ITab):
     # ---- table actions -------------------------------------------------
     def _clear(self, event=None):
         self.model.clear()
+        self.model_stored.clear()
         self._count_monitored = 0
         self._count_reflected = 0
+        self._count_stored = 0
         self._refresh_stats()
 
+    def _active_model(self):
+        return self.model_stored if self.result_tabs.getSelectedIndex() == 1 \
+            else self.model
+
     def _export_csv(self, event=None):
+        model = self._active_model()
         chooser = JFileChooser()
-        chooser.setSelectedFile(File("xss_results.csv"))
+        default = "xss_stored.csv" if model is self.model_stored else "xss_reflected.csv"
+        chooser.setSelectedFile(File(default))
         if chooser.showSaveDialog(self._root) != JFileChooser.APPROVE_OPTION:
             return
         path = chooser.getSelectedFile().getAbsolutePath()
@@ -975,26 +1354,17 @@ class ExtensionUI(ITab):
             f = open(path, "w")
             try:
                 f.write(",".join(ResultsTableModel.COLUMNS) + "\n")
-                for r in self.model.all_rows():
+                for r in model.all_rows():
                     cells = [r.time, r.method, r.url, r.param, str(r.status),
-                             r.reflection, str(r.length)]
-                    # CSV-escape each cell
+                             r.reflection, r.content_type, r.context, str(r.length)]
                     esc = ['"%s"' % c.replace('"', '""') for c in cells]
                     f.write(",".join(esc) + "\n")
             finally:
                 f.close()
             self._logger.info("Exported %d rows to %s" %
-                              (self.model.getRowCount(), path))
+                              (model.getRowCount(), path))
         except Exception:
             self._logger.error("export_csv", sys.exc_info())
-
-    def _selected_rows(self):
-        # convert view indices -> model indices (table may be sorted/filtered)
-        rows = []
-        for view_idx in self.table.getSelectedRows():
-            rows.append(self.model.get_row(
-                self.table.convertRowIndexToModel(view_idx)))
-        return rows
 
     def _send_to_repeater(self, rows):
         for r in rows:
@@ -1008,18 +1378,26 @@ class ExtensionUI(ITab):
             self._callbacks.sendToIntruder(r.host, r.port, r.https, r.request)
 
     def _copy_url(self, rows):
-        Utilities(None).copy_to_clipboard(
-            "\n".join([r.url for r in rows]))
+        Utilities(None).copy_to_clipboard("\n".join([r.url for r in rows]))
 
     def _copy_request(self, rows):
         helpers_txt = "\n\n".join(
             [self._callbacks.getHelpers().bytesToString(r.request) for r in rows])
         Utilities(None).copy_to_clipboard(helpers_txt)
 
-    # ---- mouse (double-click + context menu) --------------------------
+    # ---- mouse (double-click + context menu), bound to one table -------
     class _TableMouse(MouseAdapter):
-        def __init__(self, ui):
+        def __init__(self, ui, table, model):
             self.ui = ui
+            self.table = table
+            self.model = model
+
+        def _rows(self):
+            out = []
+            for view_idx in self.table.getSelectedRows():
+                out.append(self.model.get_row(
+                    self.table.convertRowIndexToModel(view_idx)))
+            return out
 
         def mousePressed(self, event):
             self._maybe_popup(event)
@@ -1028,34 +1406,30 @@ class ExtensionUI(ITab):
             self._maybe_popup(event)
 
         def mouseClicked(self, event):
-            # double-click -> send to Repeater
             if event.getClickCount() == 2:
-                rows = self.ui._selected_rows()
+                rows = self._rows()
                 if rows:
                     self.ui._send_to_repeater(rows)
 
         def _maybe_popup(self, event):
             if not event.isPopupTrigger():
                 return
-            table = self.ui.table
-            row = table.rowAtPoint(event.getPoint())
-            if row >= 0 and not table.isRowSelected(row):
-                table.setRowSelectionInterval(row, row)
+            row = self.table.rowAtPoint(event.getPoint())
+            if row >= 0 and not self.table.isRowSelected(row):
+                self.table.setRowSelectionInterval(row, row)
             self._popup().show(event.getComponent(), event.getX(), event.getY())
 
         def _popup(self):
-            ui = self.ui
+            ui, mouse = self.ui, self
             menu = JPopupMenu()
 
             def item(label, handler):
                 mi = JMenuItem(label)
-                mi.addActionListener(self._Handler(ui, handler))
+                mi.addActionListener(mouse._Handler(mouse, handler))
                 return mi
 
-            menu.add(item("Send to Repeater",
-                          lambda rows: ui._send_to_repeater(rows)))
-            menu.add(item("Send to Intruder",
-                          lambda rows: ui._send_to_intruder(rows)))
+            menu.add(item("Send to Repeater", lambda rows: ui._send_to_repeater(rows)))
+            menu.add(item("Send to Intruder", lambda rows: ui._send_to_intruder(rows)))
             menu.add(item("Copy URL", lambda rows: ui._copy_url(rows)))
             menu.add(item("Copy Request", lambda rows: ui._copy_request(rows)))
             menu.addSeparator()
@@ -1064,15 +1438,15 @@ class ExtensionUI(ITab):
             return menu
 
         class _Handler(ActionListener):
-            def __init__(self, ui, fn):
-                self.ui = ui
+            def __init__(self, mouse, fn):
+                self.mouse = mouse
                 self.fn = fn
             def actionPerformed(self, event):
-                self.fn(self.ui._selected_rows())
+                self.fn(self.mouse._rows())
 
     # ---- thread-safe UI updates ---------------------------------------
     def add_row_live(self, result_row):
-        """Add a monitored request row the instant it is seen (live)."""
+        """Add a monitored request row to the Reflected tab (live)."""
         def _do():
             self.model.add_row(result_row)
             self._count_monitored += 1
@@ -1082,12 +1456,20 @@ class ExtensionUI(ITab):
         SwingUtilities.invokeLater(_do)
 
     def update_row(self, result_row, became_reflected=False):
-        """Repaint an existing row after a new reflection is confirmed."""
+        """Repaint a Reflected-tab row after a new reflection is confirmed."""
         def _do():
             self.model.update_row(result_row)
             if became_reflected:
                 self._count_reflected += 1
                 self._refresh_stats()
+        SwingUtilities.invokeLater(_do)
+
+    def add_stored(self, result_row):
+        """Add a finding to the Stored tab."""
+        def _do():
+            self.model_stored.add_row(result_row)
+            self._count_stored += 1
+            self._refresh_stats()
         SwingUtilities.invokeLater(_do)
 
     def append_log(self, text):
@@ -1130,12 +1512,15 @@ class Scanner(object):
         # (pre-flags/colours future live rows for the same endpoint)
         self._reflected_keys = {}
 
-        # stored / "re-visit" detection: every probe value we have actually
-        # injected (value -> probe dict), plus a de-dup set so each stored hit
-        # is logged once per (probe, path).
-        self._sent_probe_values = {}
-        self._sent_lock = threading.Lock()
-        self._stored_seen = set()
+        # STORED detection: one COMBINED marker per (param) carries all the
+        # selected special chars in a single value, so a single stored write
+        # lets us test every char independently on later page loads.
+        #   self._stored_markers: base_token -> entry
+        #   entry = {base, value, checks{class->needle}, src_url, src_param}
+        self._stored_markers = {}
+        self._stored_lock = threading.Lock()
+        self._stored_id = 0
+        self._stored_seen = set()          # (base|path) already reported
 
         # rate limiter state
         self._rl_lock = threading.Lock()
@@ -1240,6 +1625,22 @@ class Scanner(object):
                                  "variant": None, "probe": probe,
                                  "label": "PATH"})
 
+            # --- STORED planting: one combined marker per parameter --------
+            # (all selected chars in a single value -> survives "last write
+            #  wins" storage and lets us test every char on a later visit)
+            if self._cfg.enable_stored:
+                for desc in self._parser.parse(request, req_info, method):
+                    key = "%s|%s|stored|%s" % (method, path, desc["name"])
+                    if self._already_tested(key):
+                        continue
+                    value, entry = self._new_stored_marker(method, url, desc)
+                    if value is None:
+                        continue
+                    jobs.append({"placement": "stored", "desc": desc,
+                                 "variant": None, "probe": None,
+                                 "label": "STORE " + desc["name"],
+                                 "stored_value": value})
+
         # register + show the monitored row (live), assigning a stable id
         with self._id_lock:
             rid = self._next_id
@@ -1268,48 +1669,122 @@ class Scanner(object):
             row.add_reflection(probe)
             self._add_param(row, place_label)
 
+    def _new_stored_marker(self, method, url, desc):
+        """
+        Build ONE combined stored value carrying every selected special char,
+        each behind its own sub-token so we can tell which survived later.
+        Returns (value, entry) or (None, None) if nothing is selected.
+        """
+        checks_wanted = []
+        if self._cfg.check_squote:
+            checks_wanted.append(("squote", "q", "'", "'", COLOR_BLUE, "blue", 2))
+        if self._cfg.check_dquote:
+            checks_wanted.append(("dquote", "d", '"', '"', COLOR_GREEN, "green", 3))
+        if self._cfg.check_angle:
+            checks_wanted.append(("angle", "g", "<>", "<>", COLOR_RED, "red", 4))
+        custom = self._cfg.custom_payload.strip()
+        if custom:
+            checks_wanted.append(("custom", "c", custom, "custom", COLOR_ORANGE,
+                                  "orange", 1))
+        if not checks_wanted:
+            return None, None
+
+        with self._stored_lock:
+            self._stored_id += 1
+            base = self._cfg.canary + "st" + format(self._stored_id, "04x")
+
+        pieces, checks = [], {}
+        for cid, suffix, chars, label, color, hl, sev in checks_wanted:
+            token = base + suffix
+            pieces.append(token + chars)           # e.g. <base>q'
+            checks[cid] = {"needle": token + chars, "label": label,
+                           "color": color, "hl": hl, "sev": sev}
+        value = "".join(pieces)
+
+        entry = {"base": base, "value": value, "checks": checks,
+                 "src_url": url.toString(), "src_param": desc["name"],
+                 "method": method}
+        with self._stored_lock:
+            self._stored_markers[base] = entry
+        return value, entry
+
     def _stored_scan(self, row, response, method, url, message_info):
         """
-        Scan a normally-loaded page for any probe value we planted earlier.
-        Because each probe carries a random per-session canary, a match here
-        means the payload was STORED and echoed back on this page (classic
-        edit-function / re-visit XSS). The current row is coloured accordingly
-        and each (probe, path) hit is logged once.
+        STORED detection: read the body of every in-scope GET/POST response and
+        look for a combined marker we planted earlier. For each marker found,
+        report which of ' " <> (or custom) survived UNENCODED, the response
+        Content-Type, and the HTML context (tag/attribute) of the reflection.
+        A separate Stored-tab row is created per (marker, path), once.
         """
         if not self._cfg.enable_stored or response is None:
             return
-        with self._sent_lock:
-            sent = dict(self._sent_probe_values)   # value -> probe snapshot
-        if not sent:
+        if method not in ("GET", "POST"):
+            return
+        with self._stored_lock:
+            markers = dict(self._stored_markers)
+        if not markers:
             return
 
         body = self._detector.body_str(response)
-        if not body:
+        # cheap gate: our stored tokens all share this prefix
+        prefix = self._cfg.canary + "st"
+        if not body or prefix not in body:
             return
+
+        ctype = self._utils.response_content_type(response)
         path = url.getPath()
 
-        for value, probe in sent.items():
-            if value in body:
-                row.add_reflection(probe)
-                self._add_param(row, "STORED")
-                skey = probe["id"] + "|" + path
-                with self._tested_lock:
-                    is_new = skey not in self._stored_seen
-                    self._stored_seen.add(skey)
-                if is_new:
-                    self._logger.log_finding(
-                        self._utils.now(), method, url.toString(),
-                        "STORED (re-visit)", probe["label"], row.status,
-                        row.length, True)
-                    # the browsed proxy item IS writable -> highlight it
-                    if self._cfg.highlight:
-                        try:
-                            message_info.setHighlight(probe["hl"])
-                            message_info.setComment(
-                                "STORED XSS reflection (%s) echoed on page load"
-                                % probe["label"])
-                        except Exception:
-                            pass
+        for base, entry in markers.items():
+            if base not in body:
+                continue
+            survived = []                     # list of check dicts that reflected
+            first_idx = None
+            for cid, chk in entry["checks"].items():
+                pos = body.find(chk["needle"])
+                if pos != -1:
+                    survived.append(chk)
+                    if first_idx is None or pos < first_idx:
+                        first_idx = pos
+            if not survived:
+                continue                       # stored but fully encoded -> skip
+
+            skey = base + "|" + path
+            with self._stored_lock:
+                is_new = skey not in self._stored_seen
+                self._stored_seen.add(skey)
+            if not is_new:
+                continue
+
+            context = html_context(body, first_idx if first_idx is not None else 0)
+            labels = " ".join(c["label"] for c in
+                              sorted(survived, key=lambda x: -x["sev"]))
+            best = max(survived, key=lambda x: x["sev"])
+
+            status, length = self._detector.status_length(response)
+            srv = message_info.getHttpService()
+            srow = ResultRow(
+                self._utils.now(), method, url.toString(),
+                "STORED (src param: %s)" % entry["src_param"],
+                status, labels, length,
+                message_info.getRequest(), response,
+                srv.getHost(), srv.getPort(), srv.getProtocol() == "https")
+            srow.content_type = ctype
+            srow.context = context
+            srow.color_val = content_color(ctype)
+            self._ui.add_stored(srow)
+
+            self._logger.log_finding(
+                self._utils.now(), method, url.toString(),
+                "STORED src=%s" % entry["src_param"], labels, status, length, True)
+
+            if self._cfg.highlight:
+                try:
+                    message_info.setHighlight(content_hl(ctype))
+                    message_info.setComment(
+                        "STORED XSS (%s) | ctype: %s | %s" %
+                        (labels, ctype, context))
+                except Exception:
+                    pass
 
     def _param_label(self, desc, variant):
         """Human label for a parameter, annotated with the swap technique."""
@@ -1361,11 +1836,30 @@ class Scanner(object):
             self._last_request = time.time()
 
     def _process(self, job):
-        probe = job["probe"]
         placement = job["placement"]
+        label = job["label"]
+
+        # --- STORED planting: inject the combined marker and just send it.
+        #     Detection is done passively when a later page echoes it back.
+        if placement == "stored":
+            value = job["stored_value"]
+            injected = self._builder.build(job["request"], job["desc"], value)
+            if injected is None:
+                return
+            self._rate_limit()
+            try:
+                self._callbacks.makeHttpRequest(job["service"], injected)
+            except Exception:
+                self._logger.error("makeHttpRequest(stored)", sys.exc_info())
+                return
+            self._logger.log_finding(self._utils.now(), job["method"],
+                                     job["url"], label, "stored-marker planted",
+                                     0, len(value), False)
+            return
+
+        probe = job["probe"]
         value = probe["value"]
         marker = probe["value"]           # decoded string we search for
-        label = job["label"]
 
         # build the test request for this placement + probe value
         if placement == "path":
@@ -1379,12 +1873,6 @@ class Scanner(object):
             method_used = job["method"]
         if injected is None:
             return
-
-        # remember this probe value has been planted -> stored-scan can find it
-        # if it later surfaces on a normal page load.
-        if self._cfg.enable_stored:
-            with self._sent_lock:
-                self._sent_probe_values[value] = probe
 
         self._rate_limit()
 
@@ -1425,21 +1913,30 @@ class Scanner(object):
             became = not row.has_reflection()   # first reflection on this row?
             row.add_reflection(probe)
             self._add_param(row, label)
-            # keep the most-severe probe's request as the row PoC
-            if row.color_val is probe["color"] or row.request is None:
+            if row.color_val is None or row.request is None:
                 row.request = injected
                 row.response = response
                 row.status = analysis["status"]
                 row.length = analysis["length"]
+                row.content_type = self._utils.response_content_type(response)
+                rbody = self._detector.body_str(response)
+                ridx = rbody.find(marker)
+                row.context = html_context(rbody, ridx) if ridx != -1 else ""
+            # row colour now reflects the CONTENT-TYPE (red = renderable/
+            # executable, yellow = anything else)
+            if not row.content_type:
+                row.content_type = self._utils.response_content_type(response)
+            row.color_val = content_color(row.content_type)
             self._ui.update_row(row, became_reflected=became)
 
-        # colour the ORIGINAL proxy history item by probe severity
+        # colour the ORIGINAL proxy history item by content-type
         if self._cfg.highlight:
             try:
                 mi = job["message_info"]
-                mi.setHighlight(probe["hl"])
-                mi.setComment("Reflected XSS probe (%s) | Where: %s | "
-                              "Payload: %s" % (probe["label"], label, value))
+                mi.setHighlight(content_hl(row.content_type if row else ""))
+                mi.setComment("Reflected XSS (%s) | Where: %s | ctype: %s" %
+                              (probe["label"], label,
+                               row.content_type if row else "?"))
             except Exception:
                 pass
 
@@ -1452,7 +1949,7 @@ class BurpExtender(IBurpExtender, IHttpListener, IExtensionStateListener):
     def registerExtenderCallbacks(self, callbacks):
         self._callbacks = callbacks
         self._helpers = callbacks.getHelpers()
-        callbacks.setExtensionName("xss_test")
+        callbacks.setExtensionName("XSS Sentinel")
 
         stdout = PrintWriter(callbacks.getStdout(), True)
 
@@ -1463,8 +1960,9 @@ class BurpExtender(IBurpExtender, IHttpListener, IExtensionStateListener):
         self._parser = ParameterParser(self._helpers, self._utils, self._cfg)
         self._builder = RequestBuilder(self._helpers, self._utils, self._cfg)
         self._detector = ReflectionDetector(self._helpers, self._cfg)
+        self._license = LicenseManager(self._cfg, self._logger)
 
-        self._ui = ExtensionUI(callbacks, self._cfg, self._logger)
+        self._ui = ExtensionUI(callbacks, self._cfg, self._logger, self._license)
         self._logger.attach_ui(self._ui)
 
         self._scanner = Scanner(callbacks, self._helpers, self._cfg,
@@ -1477,12 +1975,18 @@ class BurpExtender(IBurpExtender, IHttpListener, IExtensionStateListener):
         callbacks.registerExtensionStateListener(self)
 
         self._scanner.start()
-        self._logger.info("xss_test loaded (created by huzaifa0x0). "
-                          "Monitoring in-scope Proxy traffic.")
+        # silent re-validation every hour; blocks features if the key is revoked
+        self._license.start_auto(self._ui._on_auto_result)
+        self._logger.info("XSS Sentinel loaded (created by huzaifa0x0). "
+                          "Validate your license key to enable monitoring.")
+        self._logger.info("Your machine license key: %s" % self._license.key())
 
     # ---- IHttpListener -------------------------------------------------
     def processHttpMessage(self, tool_flag, message_is_request, message_info):
         try:
+            # NOTHING runs until the license key has been validated
+            if not self._cfg.licensed:
+                return
             # react on RESPONSES only, from the Proxy tool (HTTP history)
             if message_is_request:
                 return
@@ -1497,7 +2001,8 @@ class BurpExtender(IBurpExtender, IHttpListener, IExtensionStateListener):
     # ---- IExtensionStateListener --------------------------------------
     def extensionUnloaded(self):
         try:
+            self._license.stop()
             self._scanner.stop()
-            self._logger.info("xss_test unloaded. Workers stopped.")
+            self._logger.info("XSS Sentinel unloaded. Workers stopped.")
         except Exception:
             pass

@@ -1230,11 +1230,14 @@ class ExtensionUI(ITab):
         # "Reflected only" is a view filter, not a config flag
         self.cb_refl_only = JCheckBox("Show Reflected Only", False)
         self.cb_refl_only.addActionListener(self._VulnFilterToggle(self))
+        # "HTML context only" filters to reflections rendered as HTML
+        self.cb_html_only = JCheckBox("HTML Context Only", False)
+        self.cb_html_only.addActionListener(self._VulnFilterToggle(self))
         for cb in (self.cb_enabled, self.cb_get, self.cb_post, self.cb_json,
                    self.cb_multipart, self.cb_xml, self.cb_logging,
                    self.cb_highlight, self.cb_swap, self.cb_path, self.cb_stored,
                    self.cb_squote, self.cb_dquote, self.cb_angle,
-                   self.cb_refl_only):
+                   self.cb_refl_only, self.cb_html_only):
             checks.add(cb)
 
         fields = JPanel(GridLayout(0, 2, 6, 4))
@@ -1309,24 +1312,39 @@ class ExtensionUI(ITab):
             self.ui._sync_config()
 
     class _VulnFilterToggle(ActionListener):
-        """Show only rows that have at least one reflection when checked."""
+        """Re-apply the combined view filters when a filter checkbox toggles."""
         def __init__(self, ui):
             self.ui = ui
         def actionPerformed(self, event):
-            self.ui._apply_reflected_filter(event.getSource().isSelected())
+            self.ui._apply_filters()
 
-    def _apply_reflected_filter(self, only_reflected):
-        if not only_reflected:
+    def _apply_filters(self):
+        refl_only = self.cb_refl_only.isSelected()
+        html_only = self.cb_html_only.isSelected()
+        if not refl_only and not html_only:
             self.sorter.setRowFilter(None)
             return
         model = self.model
+        html_types = ("text/html", "application/xhtml+xml", "image/svg+xml")
 
         class _Filter(RowFilter):
             def include(self, entry):
                 try:
-                    return model.get_row(entry.getIdentifier()).has_reflection()
+                    r = model.get_row(entry.getIdentifier())
                 except Exception:
                     return True
+                if refl_only and not r.has_reflection():
+                    return False
+                if html_only:
+                    if not r.has_reflection():
+                        return False
+                    base = (r.content_type or "").split(";")[0].strip().lower()
+                    ctx = (r.context or "").lower()
+                    is_html = (base in html_types or "html text" in ctx
+                               or "in <" in ctx or "html comment" in ctx)
+                    if not is_html:
+                        return False
+                return True
         self.sorter.setRowFilter(_Filter())
 
     # ---- table actions -------------------------------------------------
@@ -1369,9 +1387,20 @@ class ExtensionUI(ITab):
     def _send_to_repeater(self, rows):
         for r in rows:
             self._repeater_counter += 1
-            tab_name = "XSS-%d" % self._repeater_counter
+            param = self._short_param(r.param)
+            ctype = (r.content_type or "").split(";")[0].strip()
+            tab_name = "XSS-%d %s" % (self._repeater_counter, param)
+            if ctype:
+                tab_name += " [%s]" % ctype
             self._callbacks.sendToRepeater(r.host, r.port, r.https,
                                            r.request, tab_name)
+
+    def _short_param(self, param):
+        """Return a concise vulnerable-parameter label for a Repeater tab."""
+        if not param:
+            return "?"
+        first = param.split(",")[0].strip()
+        return first if first else "?"
 
     def _send_to_intruder(self, rows):
         for r in rows:
